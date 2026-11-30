@@ -21,13 +21,16 @@ from flask import (
 
 app = Flask(__name__)
 
-@app.before_request
+app.secret_key = os.environ.get("SECRET_KEY")
+
+if not app.secret_key:
+
+    raise RuntimeError(
+        "SECRET_KEY environment variable is required."
+    )
+
+
 def generate_csrf_token():
-    if "csrf_token" not in session:
-        session["csrf_token"] = secrets.token_hex(32)
-
-
-def get_csrf_token():
     token = session.get("csrf_token")
 
     if token is None:
@@ -40,12 +43,8 @@ def get_csrf_token():
 @app.context_processor
 def inject_csrf_token():
     return {
-        "csrf_token": get_csrf_token()
+        "csrf_token": generate_csrf_token()
     }
-app.secret_key = os.environ.get(
-    "SECRET_KEY",
-    "dev-only-change-me"
-)
 
 DB_PATH = Path(__file__).resolve().parent / "tourism.db"
 
@@ -167,6 +166,20 @@ def get_available_request_capacity(connection, tour_id, preferred_date):
 def init_db():
 
     with get_connection() as connection:
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL
+                    CHECK(role IN ('public', 'operator', 'admin')),
+                status TEXT NOT NULL
+                    CHECK(status IN ('ACTIVE', 'PENDING_APPROVAL', 'DISABLED')),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tours (
