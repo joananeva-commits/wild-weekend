@@ -1,3 +1,4 @@
+import pyodbc
 import sqlite3
 import os
 import secrets
@@ -56,6 +57,9 @@ print("DATABASE:", DB_PATH)
 # =====================================================
 
 def get_connection():
+    conn_str = os.environ.get("MSSQL_CONN_STR")
+    if conn_str:
+        return pyodbc.connect(conn_str)
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
