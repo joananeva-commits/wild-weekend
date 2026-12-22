@@ -25,7 +25,6 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY")
 
 if not app.secret_key:
-
     raise RuntimeError(
         "SECRET_KEY environment variable is required."
     )
@@ -47,23 +46,89 @@ def inject_csrf_token():
         "csrf_token": generate_csrf_token()
     }
 
+
 DB_PATH = Path(__file__).resolve().parent / "tourism.db"
 
-print("DATABASE:", DB_PATH)
-
 
 # =====================================================
-# DATABASE CONNECTION
+# DATABASE CONNECTION (SQLite locally / Azure SQL via DATABASE_URL)
 # =====================================================
+
+class DictCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, sql, params=()):
+        self._cursor.execute(sql, params)
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        self._cursor.executemany(sql, seq_of_params)
+        return self
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        if row is None:
+            return None
+        columns = [col[0] for col in self._cursor.description]
+        return dict(zip(columns, row))
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        if not rows:
+            return []
+        columns = [col[0] for col in self._cursor.description]
+        return [dict(zip(columns, row)) for row in rows]
+
+
+class PyodbcConnectionWrapper:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=()):
+        cursor = DictCursor(self._conn.cursor())
+        return cursor.execute(sql, params)
+
+    def executemany(self, sql, seq_of_params):
+        cursor = DictCursor(self._conn.cursor())
+        return cursor.executemany(sql, seq_of_params)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self._conn.rollback()
+        else:
+            self._conn.commit()
+        self._conn.close()
+        return False
+
+
+def get_db_url():
+    return os.environ.get("DATABASE_URL") or os.environ.get("MSSQL_CONN_STR")
+
 
 def get_connection():
-    conn_str = os.environ.get("MSSQL_CONN_STR")
+    conn_str = get_db_url()
     if conn_str:
-        return pyodbc.connect(conn_str)
+        raw_conn = pyodbc.connect(conn_str)
+        return PyodbcConnectionWrapper(raw_conn)
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
+
+
 def validate_csrf():
     expected = session.get("csrf_token")
     received = request.form.get("csrf_token", "")
@@ -74,6 +139,7 @@ def validate_csrf():
         or not compare_digest(expected, received)
     ):
         abort(400)
+
 
 def login_required(view):
     @wraps(view)
@@ -102,6 +168,7 @@ def role_required(*roles):
 
     return decorator
 
+
 # =====================================================
 # CAPACITY CHECK - LEGACY DEPARTURES
 # =====================================================
@@ -121,13 +188,13 @@ def get_available_capacity(connection, departure_id):
 
     confirmed = connection.execute(
         """
-        SELECT COALESCE(SUM(participants), 0)
+        SELECT COALESCE(SUM(participants), 0) AS total
         FROM bookings
         WHERE departure_id = ?
           AND status = 'CONFIRMED'
         """,
         (departure_id,)
-    ).fetchone()[0]
+    ).fetchone()["total"]
 
     return departure["capacity"] - confirmed
 
@@ -151,23 +218,25 @@ def get_available_request_capacity(connection, tour_id, preferred_date):
 
     confirmed = connection.execute(
         """
-        SELECT COALESCE(SUM(participants), 0)
+        SELECT COALESCE(SUM(participants), 0) AS total
         FROM booking_requests
         WHERE tour_id = ?
           AND preferred_date = ?
           AND status = 'CONFIRMED'
         """,
         (tour_id, preferred_date)
-    ).fetchone()[0]
+    ).fetchone()["total"]
 
     return tour["capacity"] - confirmed
 
 
 # =====================================================
-# DATABASE INITIALIZATION
+# DATABASE INITIALIZATION (Local SQLite only)
 # =====================================================
 
 def init_db():
+    if get_db_url():
+        return
 
     with get_connection() as connection:
 
@@ -221,7 +290,7 @@ def init_db():
                 FOREIGN KEY (tour_id) REFERENCES tours(id)
             )
         """)
-            
+
         columns = [
             row["name"]
             for row in connection.execute(
@@ -234,12 +303,11 @@ def init_db():
                 ALTER TABLE booking_requests
                 ADD COLUMN user_id INTEGER
                 REFERENCES users(id)
-
-        """)
+            """)
 
         user_count = connection.execute(
-            "SELECT COUNT(*) FROM users"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS cnt FROM users"
+        ).fetchone()["cnt"]
 
         if user_count == 0:
             connection.execute(
@@ -254,8 +322,6 @@ def init_db():
                     generate_password_hash("yoana2026")
                 )
             )
-
-        # Check for missing columns in an existing database.
 
         booking_columns = {
             row["name"]
@@ -287,14 +353,11 @@ def init_db():
                 """
             )
 
-        # Create tours if the database is empty.
-
         count = connection.execute(
-            "SELECT COUNT(*) FROM tours"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS cnt FROM tours"
+        ).fetchone()["cnt"]
 
         if count == 0:
-
             connection.executemany(
                 """
                 INSERT INTO tours (
@@ -343,8 +406,6 @@ def init_db():
                     )
                 ]
             )
-
-        # Update locations and map queries.
 
         updates = [
             (
@@ -406,8 +467,6 @@ def init_db():
             ("/static/images/kayak-iskar.png", "kayak-iskar")
         )
 
-        # Legacy departure tables.
-
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tour_departures (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -434,6 +493,7 @@ def init_db():
                     REFERENCES tour_departures(id)
             )
         """)
+
         booking_columns = [
             row["name"]
             for row in connection.execute(
@@ -450,17 +510,15 @@ def init_db():
             )
 
         departure_count = connection.execute(
-            "SELECT COUNT(*) FROM tour_departures"
-        ).fetchone()[0]
+            "SELECT COUNT(*) AS cnt FROM tour_departures"
+        ).fetchone()["cnt"]
 
         if departure_count == 0:
-
             planina = connection.execute(
                 "SELECT id FROM tours WHERE code = 'planina'"
             ).fetchone()
 
             if planina is not None:
-
                 connection.executemany(
                     """
                     INSERT INTO tour_departures
@@ -479,6 +537,9 @@ init_db()
 
 
 def migrate_ownership():
+    if get_db_url():
+        return
+
     with get_connection() as connection:
         tour_columns = {
             row["name"]
@@ -505,7 +566,10 @@ def migrate_ownership():
                 "ALTER TABLE bookings "
                 "ADD COLUMN public_user_id INTEGER"
             )
+
+
 migrate_ownership()
+
 
 # =====================================================
 # HOME PAGE
@@ -513,7 +577,6 @@ migrate_ownership()
 
 @app.route("/")
 def home():
-
     with get_connection() as connection:
         tours = connection.execute(
             """
@@ -533,9 +596,7 @@ def home():
 
 @app.route("/tours/<int:tour_id>")
 def tour_detail(tour_id):
-
     with get_connection() as connection:
-
         tour = connection.execute(
             """
             SELECT *
@@ -568,7 +629,7 @@ def tour_detail(tour_id):
                 ON b.departure_id = d.id
             WHERE d.tour_id = ?
               AND d.is_active = 1
-            GROUP BY d.id
+            GROUP BY d.id, d.departure_date, d.capacity
             ORDER BY d.departure_date
             """,
             (tour_id,)
@@ -587,7 +648,6 @@ def tour_detail(tour_id):
 
 @app.route("/api/tours")
 def get_tours():
-
     with get_connection() as connection:
         tours = connection.execute(
             """
@@ -616,38 +676,16 @@ def get_tours():
 def booking():
     validate_csrf()
 
-    customer_name = request.form.get(
-        "customer_name", ""
-    ).strip()
-
-    email = request.form.get(
-        "email", ""
-    ).strip()
-
-    phone = request.form.get(
-        "phone", ""
-    ).strip()
-
-    fitness_level = request.form.get(
-        "fitness_level", ""
-    ).strip()
-
-    preferred_date = request.form.get(
-        "preferred_date", ""
-    ).strip()
-
-    notes = request.form.get(
-        "notes", ""
-    ).strip()
-
-    tour_id = request.form.get(
-        "tour_id", ""
-    ).strip()
+    customer_name = request.form.get("customer_name", "").strip()
+    email = request.form.get("email", "").strip()
+    phone = request.form.get("phone", "").strip()
+    fitness_level = request.form.get("fitness_level", "").strip()
+    preferred_date = request.form.get("preferred_date", "").strip()
+    notes = request.form.get("notes", "").strip()
+    tour_id = request.form.get("tour_id", "").strip()
 
     try:
-        participants = int(
-            request.form.get("participants", "")
-        )
+        participants = int(request.form.get("participants", ""))
     except ValueError:
         return "Невалидни данни.", 400
 
@@ -661,7 +699,6 @@ def booking():
         return "Моля, изберете предпочитана дата.", 400
 
     with get_connection() as connection:
-
         tour = connection.execute(
             """
             SELECT id
@@ -705,7 +742,7 @@ def booking():
 
 
 # =====================================================
-# LEGACY BOOKING CREATE
+# BOOKING CREATE (PUBLIC USER)
 # =====================================================
 
 @app.route("/bookings/new", methods=["POST"])
@@ -714,24 +751,12 @@ def booking_create():
     validate_csrf()
 
     public_user_id = session["user_id"]
-
-    customer_name = request.form.get(
-        "customer_name", ""
-    ).strip()
-
-    email = request.form.get(
-        "email", ""
-    ).strip()
+    customer_name = request.form.get("customer_name", "").strip()
+    email = request.form.get("email", "").strip()
 
     try:
-        departure_id = int(
-            request.form.get("departure_id", "")
-        )
-
-        participants = int(
-            request.form.get("participants", "")
-        )
-
+        departure_id = int(request.form.get("departure_id", ""))
+        participants = int(request.form.get("participants", ""))
     except ValueError:
         return "Невалидни данни.", 400
 
@@ -742,7 +767,6 @@ def booking_create():
         return "Броят на участниците трябва да е поне 1.", 400
 
     with get_connection() as connection:
-
         departure = connection.execute(
             """
             SELECT id
@@ -757,23 +781,23 @@ def booking_create():
 
         connection.execute(
             """
-          INSERT INTO bookings (
-    public_user_id,
-    departure_id,
-    customer_name,
-    email,
-    participants,
-    status
-)
-VALUES (?, ?, ?, ?, ?, 'PENDING')
+            INSERT INTO bookings (
+                public_user_id,
+                departure_id,
+                customer_name,
+                email,
+                participants,
+                status
+            )
+            VALUES (?, ?, ?, ?, ?, 'PENDING')
             """,
-          (
-    public_user_id,
-    departure_id,
-    customer_name,
-    email,
-    participants
-)
+            (
+                public_user_id,
+                departure_id,
+                customer_name,
+                email,
+                participants
+            )
         )
 
     return render_template("booking_success.html")
@@ -783,11 +807,9 @@ VALUES (?, ?, ?, ?, ?, 'PENDING')
 # CUSTOMER BOOKINGS
 # =====================================================
 
-
 @app.route("/bookings")
 @role_required("public")
 def bookings():
-
     with get_connection() as connection:
         rows = connection.execute(
             """
@@ -821,7 +843,6 @@ def bookings():
     )
 
 
-
 # =====================================================
 # ADMIN TOURS
 # =====================================================
@@ -849,7 +870,7 @@ def admin_tours():
         "admin_tours.html",
         tours=tours
     )
-            
+
 
 @app.route("/admin/users")
 @role_required("admin")
@@ -868,15 +889,14 @@ def admin_users():
         users=users
     )
 
+
 # =====================================================
 # CREATE TOUR
 # =====================================================
 
-
 @app.route("/admin/tours/new", methods=["GET", "POST"])
 @role_required("admin", "operator")
 def tour_create():
-
     if request.method == "GET":
         return render_template("tour_form.html", tour=None)
 
@@ -936,7 +956,6 @@ def tour_create():
     return redirect(url_for("admin_tours"))
 
 
-
 # =====================================================
 # EDIT TOUR
 # =====================================================
@@ -944,7 +963,6 @@ def tour_create():
 @app.route("/admin/tours/<int:tour_id>/edit", methods=["GET", "POST"])
 @role_required("admin", "operator")
 def tour_edit(tour_id):
-
     with get_connection() as connection:
         tour = connection.execute(
             """
@@ -1037,7 +1055,6 @@ def tour_edit(tour_id):
 @role_required("admin")
 def tour_deactivate(tour_id):
     validate_csrf()
-    
 
     with get_connection() as connection:
         connection.execute(
@@ -1075,9 +1092,7 @@ def clear_bookings():
 @app.route("/admin/bookings")
 @role_required("admin")
 def booking_list():
-
     with get_connection() as connection:
-
         bookings = connection.execute(
             """
             SELECT
@@ -1121,10 +1136,8 @@ def booking_list():
 @role_required("admin")
 def booking_confirm(booking_id):
     validate_csrf()
-    
 
     with get_connection() as connection:
-
         booking = connection.execute(
             """
             SELECT
@@ -1179,7 +1192,6 @@ def booking_cancel(booking_id):
     validate_csrf()
 
     with get_connection() as connection:
-
         booking = connection.execute(
             """
             SELECT id, status
@@ -1205,7 +1217,6 @@ def booking_cancel(booking_id):
         )
 
     return redirect(url_for("booking_list"))
-
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -1254,6 +1265,7 @@ def logout():
     session.clear()
     return redirect(url_for("home"))
 
+
 @app.route("/register", methods=["GET", "POST"])
 def register_public():
     if request.method == "GET":
@@ -1267,7 +1279,6 @@ def register_public():
 
     if not username or "@" not in email or len(password) < 8:
         return "Проверете регистрационните данни.", 400
-
 
     with get_connection() as connection:
         connection.execute(
@@ -1316,6 +1327,7 @@ def register_operator():
 
     return "Регистрацията е получена и очаква одобрение от администратор."
 
+
 @app.route(
     "/admin/users/<int:user_id>/approve",
     methods=["POST"]
@@ -1337,6 +1349,7 @@ def approve_operator(user_id):
         )
 
     return redirect(url_for("admin_users"))
+
 
 # =====================================================
 # RUN FLASK
